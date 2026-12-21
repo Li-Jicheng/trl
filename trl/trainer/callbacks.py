@@ -13,12 +13,14 @@
 # limitations under the License.
 
 import logging
+import os
 
 import pandas as pd
 import torch
 from accelerate import Accelerator
 from accelerate.state import AcceleratorState
 from accelerate.utils import gather_object
+from safetensors.torch import load_file, save_file
 from transformers import (
     GenerationConfig,
     PreTrainedModel,
@@ -30,7 +32,7 @@ from transformers import (
     TrainingArguments,
     is_wandb_available,
 )
-from transformers.trainer_utils import has_length
+from transformers.trainer_utils import PREFIX_CHECKPOINT_DIR, has_length
 from transformers.utils import is_rich_available
 
 from ..data_utils import maybe_apply_chat_template
@@ -114,6 +116,9 @@ def _generate_completions(
     return completions
 
 
+SYNC_REF_MODEL_NAME = "sync_ref_model.safetensors"
+
+
 class SyncRefModelCallback(TrainerCallback):
     """
     Callback to synchronize the model with a reference model.
@@ -153,6 +158,36 @@ class SyncRefModelCallback(TrainerCallback):
             if self.accelerator:
                 model = self.accelerator.unwrap_model(model)
             self.sync_target_model(model, self.ref_model, args.ref_model_mixup_alpha)
+
+    @staticmethod
+    def _ref_model_path(args, state):
+        checkpoint_folder = f"{PREFIX_CHECKPOINT_DIR}-{state.global_step}"
+        return os.path.join(args.output_dir, checkpoint_folder, SYNC_REF_MODEL_NAME)
+
+    def on_save(self, args, state, control, **kwargs):
+        # The synchronized reference model is part of the training state, so save its parameters with the checkpoint.
+        if self.ref_model is None or not state.is_world_process_zero:
+            return
+        path = self._ref_model_path(args, state)
+        if not os.path.isdir(os.path.dirname(path)):
+            return
+        state_dict = {name: param.detach().cpu().contiguous() for name, param in self.ref_model.named_parameters()}
+        save_file(state_dict, path)
+
+    def on_train_begin(self, args, state, control, **kwargs):
+        if self.ref_model is None or state.global_step == 0:
+            return
+        path = self._ref_model_path(args, state)
+        if not os.path.isfile(path):
+            logger.warning(
+                f"Checkpoint at step {state.global_step} does not contain {SYNC_REF_MODEL_NAME}. The reference model "
+                "will be built from its initial weights instead of the synchronized weights from the checkpoint."
+            )
+            return
+        state_dict = load_file(path)
+        with torch.no_grad():
+            for name, param in self.ref_model.named_parameters():
+                param.data.copy_(state_dict[name].to(device=param.device, dtype=param.dtype))
 
 
 class RichProgressCallback(TrainerCallback):
