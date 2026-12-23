@@ -1780,8 +1780,10 @@ class SFTTrainer(_BaseTrainer):
                         # DFT: https://huggingface.co/papers/2508.05629
                         per_token_loss = per_token_loss * outputs.log_probs.exp().detach()
                     num_tokens = outputs.label_mask.sum() if num_items_in_batch is None else num_items_in_batch
+                    # With `device_map="auto"`, the fused LM head can sit on another device than the inputs (#9185)
+                    device = self.accelerator.device
                     # Clamped so that a batch without trainable tokens reduces to a finite zero rather than `0 / 0`
-                    loss = per_token_loss.sum() / torch.as_tensor(num_tokens).clamp(min=1)
+                    loss = per_token_loss.sum().to(device) / torch.as_tensor(num_tokens, device=device).clamp(min=1)
                     if self.aux_loss_enabled:
                         weighted_aux_loss = self.router_aux_loss_coef * outputs.aux_loss
                 # Like `Trainer.compute_loss`: `num_items_in_batch` counts the tokens of every rank, and DDP averages

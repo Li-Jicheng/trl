@@ -814,17 +814,19 @@ class TestModelParallel:
         out_split["loss"].backward()
         assert all(param.grad is not None and torch.isfinite(param.grad).all() for param in model_split.parameters())
 
-    def test_train_sft(self, tmp_path):
+    @pytest.mark.parametrize("lm_head_device", [0, 1])
+    def test_train_sft(self, tmp_path, lm_head_device):
         """A model split across two devices trains, since `Trainer` doesn't wrap it in `nn.DataParallel`."""
         model_id = "trl-internal-testing/tiny-Qwen3ForCausalLM"
-        # The layout documented for naive pipeline parallelism: layers split across devices, `lm_head` on device 0
+        # The layout documented for naive pipeline parallelism: layers split across devices. `lm_head` can land on
+        # either device with `device_map="auto"`, and the fused loss must follow the inputs (#9185).
         device_map = {
             "model.embed_tokens": 0,
             "model.layers.0": 0,
             "model.layers.1": 1,
             "model.norm": 1,
             "model.rotary_emb": 1,
-            "lm_head": 0,
+            "lm_head": lm_head_device,
         }
         model = AutoModelForCausalLM.from_pretrained(model_id, dtype="float32", device_map=device_map)
         dataset = load_dataset("trl-internal-testing/zen", "standard_language_modeling", split="train")
