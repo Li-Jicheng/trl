@@ -976,3 +976,110 @@ def test_repeat_batch_dataloader_delegates_set_epoch_via_getattr():
     wrapper.set_epoch(7)
 
     assert dataloader.epoch == 7
+
+def test_iw_opd_loss_and_gradient_are_invariant_to_gradient_accumulation():
+    """Regression test for huggingface/trl#9207.
+
+    The sampled-token IW-OPD objective must be normalized by the generated tokens of the whole
+    accumulation window. The Trainer counts `num_items_in_batch` on the dataset labels before IW-OPD
+    generates completions, which made the loss depend on the microbatch split and on the unused dataset
+    answer length even when the sampled tokens were identical.
+    """
+    import shutil
+    import tempfile
+    import uuid
+    from pathlib import Path
+
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast, Qwen2Config, Qwen2ForCausalLM
+
+    base_dir = Path(tempfile.gettempdir()) / f"trl-iwopd-{uuid.uuid4().hex}"
+    base_dir.mkdir()
+
+    def make_tokenizer(path):
+        vocab = "PAD EOS UNK user assistant question answer a b c d e f g h i".split()
+        raw = Tokenizer(models.WordLevel({w: i for i, w in enumerate(vocab)}, unk_token="UNK"))
+        raw.pre_tokenizer = pre_tokenizers.Whitespace()
+        tokenizer = PreTrainedTokenizerFast(
+            tokenizer_object=raw, pad_token="PAD", eos_token="EOS", unk_token="UNK"
+        )
+        tokenizer.chat_template = (
+            "{% for m in messages %}{{ m.role + ' ' + m.content + ' ' }}{% endfor %}"
+            "{% if add_generation_prompt %}assistant {% endif %}"
+        )
+        tokenizer.save_pretrained(str(path))
+        return tokenizer
+
+    def make_model(tokenizer, path):
+        config = Qwen2Config(
+            vocab_size=len(tokenizer),
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=1,
+            num_key_value_heads=2,
+            num_attention_heads=2,
+            pad_token_id=0,
+            bos_token_id=None,
+            eos_token_id=None,
+        )
+        config._name_or_path = str(path)
+        return Qwen2ForCausalLM(config)
+
+    def run(ga, answer_tokens):
+        torch.manual_seed(11)
+        path = base_dir / f"tokenizer-ga{ga}-len{answer_tokens}"
+        path.mkdir()
+        tokenizer = make_tokenizer(path)
+        messages = [
+            {"role": "user", "content": "question"},
+            {"role": "assistant", "content": " ".join(["answer"] * answer_tokens)},
+        ]
+        args = IWOPDConfig(
+            use_cpu=True,
+            output_dir=str(base_dir / f"output-ga{ga}-len{answer_tokens}"),
+            distillation_objective="iw_opd",
+            lmbda=1.0,
+            per_device_train_batch_size=4 // ga,
+            gradient_accumulation_steps=ga,
+            max_steps=1,
+            max_length=16,
+            max_completion_length=3,
+            top_k=1,
+            top_p=1.0,
+            learning_rate=0.0,
+            max_grad_norm=0.0,
+            gradient_checkpointing=False,
+            bf16=False,
+            fp16=False,
+            report_to="none",
+            save_strategy="no",
+            logging_strategy="no",
+            disable_tqdm=True,
+        )
+        trainer = IWOPDTrainer(
+            model=make_model(tokenizer, path),
+            teacher_model=make_model(tokenizer, path),
+            args=args,
+            processing_class=tokenizer,
+            train_dataset=[{"messages": messages}] * 4,
+        )
+        gradients = []
+        trainer.model.get_output_embeddings().weight.register_hook(
+            lambda grad: gradients.append(grad.detach().clone())
+        )
+        result = trainer.train()
+        labels = [batch["labels"] for batch in trainer._buffered_inputs]
+        sampled_ids = torch.cat([label[label != -100] for label in labels]).tolist()
+        gradient_norm = torch.stack(gradients).sum(0).norm().item()
+        return sampled_ids, result.training_loss, gradient_norm
+
+    ids_4x1, loss_4x1, grad_4x1 = run(ga=1, answer_tokens=3)
+    ids_2x2, loss_2x2, grad_2x2 = run(ga=2, answer_tokens=3)
+    ids_4x1_short, loss_4x1_short, grad_4x1_short = run(ga=1, answer_tokens=1)
+
+    assert ids_4x1 == ids_2x2 == ids_4x1_short
+    torch.testing.assert_close(torch.tensor(loss_2x2), torch.tensor(loss_4x1), rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(torch.tensor(loss_4x1_short), torch.tensor(loss_4x1), rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(torch.tensor(grad_2x2), torch.tensor(grad_4x1), rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(torch.tensor(grad_4x1_short), torch.tensor(grad_4x1), rtol=1e-5, atol=1e-6)
+    shutil.rmtree(base_dir, ignore_errors=True)

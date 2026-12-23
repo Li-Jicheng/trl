@@ -604,6 +604,7 @@ class IWOPDTrainer(_BaseTrainer):
         self._buffered_on_policy_flags = None
         self._buffered_text_logs = None
         self._buffer_step = 0
+        self._iw_opd_num_items_in_batch = None
 
         # ── Loss tracking ──
         self._on_policy_loss_total = 0.0
@@ -853,6 +854,13 @@ class IWOPDTrainer(_BaseTrainer):
                     on_policy_completions.extend(completions)
             self._textual_logs["prompt"].extend(gather_object(redact_secrets(on_policy_prompts)))
             self._textual_logs["completion"].extend(gather_object(redact_secrets(on_policy_completions)))
+
+        # The Trainer counts `num_items_in_batch` on the dataset labels before this buffer replaces them with
+        # generated completions. Count the tokens that are actually trained on in this accumulation window instead,
+        # so the sampled-token IW-OPD loss does not depend on the microbatch size or on the unused dataset answers.
+        self._iw_opd_num_items_in_batch = sum(
+            int((buffered["labels"] != -100).sum()) for buffered in self._buffered_inputs if buffered is not None
+        )
 
     @profiling_decorator
     def _generate_student_completions(self, slices: list[dict[str, torch.Tensor | Any]], on_policy_indices: list[int]):
@@ -1577,6 +1585,12 @@ class IWOPDTrainer(_BaseTrainer):
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         self._raise_if_local_teacher_tokenizer_mismatch()
+
+        # IW-OPD trains on generated completions, but the Trainer's `num_items_in_batch` is counted on the dataset
+        # labels before generation. Use the valid-token count of the whole accumulation window instead (computed in
+        # `_fill_buffer`), which keeps the loss and gradients invariant to the microbatch split.
+        if self.model.training and self.distillation_objective == "iw_opd" and self._iw_opd_num_items_in_batch:
+            num_items_in_batch = self._iw_opd_num_items_in_batch
 
         # Student forward pass
         student_outputs = model(
