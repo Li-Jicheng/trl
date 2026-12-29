@@ -279,6 +279,30 @@ def get_quantization_config(model_args: ModelConfig) -> BitsAndBytesConfig | Non
     return quantization_config
 
 
+def cast_adapter_dtype(model: torch.nn.Module, args: transformers.TrainingArguments) -> None:
+    """Cast quantized QLoRA adapters to bf16 only when a sharded backend requires a uniform dtype.
+
+    PEFT keeps adapter parameters in fp32 by default. The QLoRA reference implementation trains them in bf16, but at
+    SFT's default learning rate (2e-5) the optimizer updates can be smaller than half a bf16 step, so they round away
+    and the adapter silently stops learning (#9305). FSDP and DeepSpeed ZeRO-3 cannot mix dtypes, so the cast is kept
+    for those backends only.
+    """
+    is_quantized = getattr(model, "is_loaded_in_4bit", False) or getattr(model, "is_loaded_in_8bit", False)
+    if not is_quantized or not args.bf16:
+        return
+    deepspeed_plugin = getattr(args, "deepspeed_plugin", None)
+    sharded = (
+        bool(getattr(args, "fsdp", None))
+        or args.distributed_state.distributed_type == "FSDP"
+        or (deepspeed_plugin is not None and deepspeed_plugin.zero_stage == 3)
+    )
+    if not sharded:
+        return
+    for name, param in model.named_parameters():
+        if param.requires_grad and "lora_magnitude_vector" not in name:
+            param.data = param.data.to(torch.bfloat16)
+
+
 def get_peft_config(model_args: ModelConfig) -> "PeftConfig | None":
     if model_args.use_peft is False:
         return None

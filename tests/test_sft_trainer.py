@@ -850,6 +850,26 @@ class TestSFTTrainer(TrlTestCase):
             elif "base_layer" not in n:  # We expect the peft params to be different (except for the base layer)
                 assert not torch.equal(param, new_param), f"Parameter {n} has not changed."
 
+    @require_peft
+    def test_qlora_keeps_lora_adapters_in_fp32(self):
+        # Regression test for #9305: bf16 adapters at SFT's default learning rate round small updates away.
+        model_id = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
+        model = AutoModelForCausalLM.from_pretrained(model_id, dtype="float32")
+        # Take the quantized branch without requiring bitsandbytes or a GPU.
+        model.is_loaded_in_4bit = True
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_language_modeling", split="train")
+
+        trainer = SFTTrainer(
+            model=model,
+            args=SFTConfig(output_dir=self.tmp_dir, bf16=True, use_cpu=True, report_to="none"),
+            train_dataset=dataset,
+            peft_config=LoraConfig(),
+        )
+
+        lora_a = [p for n, p in trainer.model.named_parameters() if "lora_A" in n]
+        assert lora_a
+        assert all(p.dtype == torch.float32 for p in lora_a)
+
     @pytest.mark.parametrize(
         "peft_type",
         [

@@ -80,6 +80,7 @@ from .grpo_config import GRPOConfig
 from .utils import (
     RepeatSampler,
     add_fused_lm_head,
+    cast_adapter_dtype,
     create_model_from_path,
     disable_dropout_in_model,
     get_callable_name,
@@ -607,17 +608,9 @@ class GRPOTrainer(_BaseTrainer):
         ):
             model.enable_input_require_grads()
 
-        # When training QLoRA in bf16, the PEFT adapter weights are converted to bf16 to follow the recommendations
-        # from the original paper (see https://huggingface.co/papers/2305.14314, paragraph 3). Normally, this can be
-        # done by passing `autocast_adapter_dtype=False` to `get_peft_model`, but this option is not yet supported for
-        # quantized models. See: https://github.com/huggingface/peft/issues/2889
-        # Otherwise, they stay in fp32 as in the paper's code: the fp16 grad scaler can't unscale bf16 gradients.
-        # The DoRA magnitude vector is excluded: unlike LoRA A/B, its optimizer updates can be smaller than bf16 can
-        # represent, silently freezing it, see #7268.
-        if _is_quantized_model and args.bf16:
-            for name, param in model.named_parameters():
-                if param.requires_grad and "lora_magnitude_vector" not in name:
-                    param.data = param.data.to(torch.bfloat16)
+        # QLoRA adapters stay in fp32 unless a sharded backend needs a uniform dtype: at SFT's default learning
+        # rate, bf16 updates can round away and silently freeze the adapter (#9305).
+        cast_adapter_dtype(model, args)
 
         # Reward functions
         if reward_funcs is None:
