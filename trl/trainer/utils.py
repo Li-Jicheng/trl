@@ -1139,6 +1139,19 @@ def nanstd(tensor: torch.Tensor, dim: int | tuple[int, ...] | None = None, keepd
     return std
 
 
+def _get_batch_size(seq_dict: dict[str, Sequence | None]) -> int:
+    """Return the batch size of the first batched value, ignoring scalar metadata.
+
+    A 0-d tensor holds a single value rather than a batch, so it does not define the batch
+    size no matter where it appears in the dictionary.
+    """
+    for value in seq_dict.values():
+        if value is None or (isinstance(value, torch.Tensor) and value.ndim == 0):
+            continue
+        return value.shape[0] if isinstance(value, torch.Tensor) else len(value)
+    raise ValueError("Cannot infer batch size from a dictionary that only contains scalar or None values.")
+
+
 def split_tensor_dict(
     tensor_dict: dict[str, torch.Tensor | None], num_chunks: int
 ) -> list[dict[str, torch.Tensor | None]]:
@@ -1158,8 +1171,8 @@ def split_tensor_dict(
     ]
     ```
     """
-    first_tensor = next(tensor for tensor in tensor_dict.values() if tensor is not None)
-    chunk_size = first_tensor.shape[0] // num_chunks
+    batch_size = _get_batch_size(tensor_dict)
+    chunk_size = batch_size // num_chunks
     chunks = []
     for i in range(num_chunks):
         chunk_dict = {}
@@ -1190,8 +1203,8 @@ def shuffle_sequence_dict(seq_dict: dict[str, Sequence | None]) -> dict[str, Seq
      'y': ['b', 'a', 'c']}
     ```
     """
-    # Determine batch size from the first non-None sequence
-    batch_size = len(next(v for v in seq_dict.values() if v is not None))
+    # Determine batch size from the first batched sequence
+    batch_size = _get_batch_size(seq_dict)
     return permute_sequence_dict(seq_dict, torch.randperm(batch_size))
 
 

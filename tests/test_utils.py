@@ -1656,6 +1656,29 @@ class TestShuffleSequenceDict(TrlTestCase):
             else:
                 pytest.fail("Unexpected x row in shuffled output.")
 
+    def test_scalar_metadata_first(self):
+        # A 0-d tensor carries metadata, not a batch, so it must not define the batch size (#9344)
+        x = torch.tensor([[10, 11], [20, 21], [30, 31]])
+        y = ["a", "b", "c"]
+        sequence_dict = {"count": torch.tensor(3), "x": x.clone(), "y": y}
+
+        shuffled = shuffle_sequence_dict(sequence_dict)
+
+        assert shuffled["count"].shape == ()
+        assert shuffled["count"].item() == 3
+        for i in range(3):
+            x_row = shuffled["x"][i]
+            y_val = shuffled["y"][i]
+
+            if torch.equal(x_row, torch.tensor([10, 11])):
+                assert y_val == "a"
+            elif torch.equal(x_row, torch.tensor([20, 21])):
+                assert y_val == "b"
+            elif torch.equal(x_row, torch.tensor([30, 31])):
+                assert y_val == "c"
+            else:
+                pytest.fail("Unexpected x row in shuffled output.")
+
 
 class TestSplitTensorDict(TrlTestCase):
     def test_split_equal_chunks(self):
@@ -1695,6 +1718,32 @@ class TestSplitTensorDict(TrlTestCase):
         for i in range(2):
             assert torch.equal(result[i]["x"], expected_x_chunks[i])
             assert torch.equal(result[i]["y"], torch.tensor(1))
+
+    def test_with_scalar_first(self):
+        # A 0-d tensor carries metadata, not a batch, so it must not define the chunk size (#9344)
+        x = torch.arange(12).reshape(6, 2)
+        tensor_dict = {"count": torch.tensor(6), "x": x, "y": torch.arange(6)}
+
+        result = split_tensor_dict(tensor_dict, 3)
+
+        expected_x_chunks = torch.chunk(x, 3, dim=0)
+        expected_y_chunks = torch.chunk(torch.arange(6), 3, dim=0)
+        assert len(result) == 3
+        for i in range(3):
+            assert torch.equal(result[i]["x"], expected_x_chunks[i])
+            assert torch.equal(result[i]["y"], expected_y_chunks[i])
+            assert torch.equal(result[i]["count"], torch.tensor(6))
+
+    def test_with_list_first(self):
+        # A list has no `shape`, so the batch size must be read as its length (#9344)
+        x = torch.arange(6)
+        y = list(range(6))
+        tensor_dict = {"y": y, "x": x}
+
+        result = split_tensor_dict(tensor_dict, 2)
+
+        assert [chunk["y"] for chunk in result] == [[0, 1, 2], [3, 4, 5]]
+        assert [chunk["x"].tolist() for chunk in result] == [[0, 1, 2], [3, 4, 5]]
 
 
 _FUSED_LM_HEAD_MODEL_IDS = [
