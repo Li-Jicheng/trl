@@ -1591,6 +1591,56 @@ class TestSelectiveLogSoftmax(TrlTestCase):
         else:
             torch.testing.assert_close(actual_output, expected_output, rtol=1e-5, atol=1e-5)
 
+    @pytest.mark.parametrize("dtype", [torch.float64, torch.float32, torch.float16, torch.bfloat16])
+    def test_selective_log_softmax_1d(self, dtype):
+        """Test selective_log_softmax with 1D logits and a scalar index"""
+        vocab_size = 128
+        logits = torch.randn(vocab_size, dtype=dtype)
+        index = torch.tensor(7)
+
+        expected_output = logits.log_softmax(-1)[index]
+        actual_output = selective_log_softmax(logits, index)
+
+        assert actual_output.shape == ()
+        if dtype in [torch.float16, torch.bfloat16]:
+            assert torch.equal(actual_output, expected_output)
+        else:
+            torch.testing.assert_close(actual_output, expected_output, rtol=1e-5, atol=1e-5)
+
+    @pytest.mark.parametrize("dtype", [torch.float64, torch.float32, torch.float16, torch.bfloat16])
+    def test_selective_log_softmax_1d_multi_index(self, dtype):
+        """Test selective_log_softmax with 1D logits and several selected indices"""
+        vocab_size = 128
+        logits = torch.randn(vocab_size, dtype=dtype)
+        index = torch.tensor([3, 7])
+
+        expected_output = logits.log_softmax(-1)[index]
+        actual_output = selective_log_softmax(logits, index)
+
+        assert actual_output.shape == (2,)
+        if dtype in [torch.float16, torch.bfloat16]:
+            assert torch.equal(actual_output, expected_output)
+        else:
+            torch.testing.assert_close(actual_output, expected_output, rtol=1e-5, atol=1e-5)
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    def test_selective_log_softmax_and_entropy_1d(self, dtype):
+        """Test selective_log_softmax_and_entropy with 1D logits and a scalar index"""
+        vocab_size = 128
+        logits = torch.randn(vocab_size, dtype=dtype)
+        index = torch.tensor(7)
+
+        reference_logprobs = logits.log_softmax(-1)
+        expected_logprob = reference_logprobs[index]
+        expected_entropy = -(reference_logprobs.exp() * reference_logprobs).sum()
+
+        actual_logprob, actual_entropy = selective_log_softmax_and_entropy(logits, index)
+
+        assert actual_logprob.shape == ()
+        assert actual_entropy.shape == ()
+        torch.testing.assert_close(actual_logprob, expected_logprob, rtol=1e-3, atol=1e-3)
+        torch.testing.assert_close(actual_entropy, expected_entropy, rtol=1e-3, atol=1e-3)
+
 
 class TestShuffleSequenceDict(TrlTestCase):
     def test_shuffle_preserves_shape(self):

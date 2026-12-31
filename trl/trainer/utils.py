@@ -587,6 +587,14 @@ def selective_log_softmax(
 
     if temperature != 1.0:
         logits = logits / temperature
+    # A 1D logits tensor is a single row, but the loops below expect a leading dimension. The Triton kernel above
+    # already handles 1D logits, so only the fallback path needs the temporary dimension.
+    unbatched = logits.ndim == 1
+    if unbatched:
+        logits = logits.unsqueeze(0)
+        index = index.unsqueeze(0)
+        if row_mask is not None:
+            row_mask = row_mask.unsqueeze(0)
     squeeze = index.ndim == logits.ndim - 1
     if squeeze:
         index = index.unsqueeze(-1)
@@ -609,6 +617,8 @@ def selective_log_softmax(
         per_token_logps = per_token_logps.squeeze(-1)
     if row_mask is not None:
         per_token_logps = per_token_logps.masked_fill(row_mask == 0, 0.0)
+    if unbatched:
+        per_token_logps = per_token_logps.squeeze(0)
 
     return per_token_logps
 
