@@ -361,6 +361,24 @@ class TestCPOTrainer(TrlTestCase):
             if param.sum() != 0:
                 assert not torch.equal(param, new_param)
 
+    @pytest.mark.parametrize("alpha, logp", [(0.5, -104.0), (-0.1, -200.0)])
+    def test_alphapo_loss_finite_for_large_negative_logps(self, alpha, logp):
+        dataset = Dataset.from_dict({"prompt": ["hello"], "chosen": ["hello world"], "rejected": ["hello there"]})
+        training_args = CPOConfig(output_dir=self.tmp_dir, report_to="none", alpha=alpha, use_cpu=True, bf16=False)
+        trainer = CPOTrainer(
+            model=self.model, args=training_args, processing_class=self.tokenizer, train_dataset=dataset
+        )
+
+        chosen = torch.tensor([logp], dtype=torch.float32, requires_grad=True)
+        rejected = torch.tensor([logp], dtype=torch.float32, requires_grad=True)
+        loss, _, _ = trainer.cpo_loss(chosen, rejected)
+
+        assert torch.isfinite(loss).all()
+        loss.sum().backward()
+        assert torch.isfinite(chosen.grad).all()
+        assert torch.isfinite(rejected.grad).all()
+        assert chosen.grad.abs().sum() > 0
+
     def test_pad_token_id_synced_with_model_config(self):
         # This model's tokenizer has no pad token, so the trainer falls back to the eos token. The model configs must
         # follow: otherwise `Trainer` realigns them at train time and reports it as a change the user did not make.

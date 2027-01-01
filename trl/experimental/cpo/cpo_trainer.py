@@ -675,6 +675,14 @@ class CPOTrainer(_BaseTrainer):
 
         return concatenated_batch
 
+    @staticmethod
+    def _alphapo_rewards(logps: torch.FloatTensor, alpha: float) -> torch.FloatTensor:
+        # Evaluate r = (1 - exp(-alpha * logp)) / alpha in log space. Computing p = exp(logp) first underflows for
+        # logp < -103 in float32, turning r into -inf. expm1 is also avoided for very negative z because its backward
+        # uses expm1(z) + 1, which rounds to 0 and drops the gradient.
+        z = -alpha * logps
+        return torch.where(z < -0.5, 1.0 - torch.exp(z.clamp(max=0.0)), -torch.expm1(z)) / alpha
+
     def cpo_loss(
         self,
         policy_chosen_logps: torch.FloatTensor,
@@ -695,13 +703,8 @@ class CPOTrainer(_BaseTrainer):
         """
         # Apply AlphaPO reward transformation if alpha != 0
         if self.alpha != 0.0:
-            # Compute probabilities
-            chosen_probs = torch.exp(policy_chosen_logps)
-            rejected_probs = torch.exp(policy_rejected_logps)
-
-            # Apply AlphaPO transformation: r = (1 - p^(-alpha)) / alpha
-            policy_chosen_rewards = (1 - chosen_probs.pow(-self.alpha)) / self.alpha
-            policy_rejected_rewards = (1 - rejected_probs.pow(-self.alpha)) / self.alpha
+            policy_chosen_rewards = self._alphapo_rewards(policy_chosen_logps, self.alpha)
+            policy_rejected_rewards = self._alphapo_rewards(policy_rejected_logps, self.alpha)
 
             logits = (policy_chosen_rewards - policy_rejected_rewards).to(self.accelerator.device)
         else:
